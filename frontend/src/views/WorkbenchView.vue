@@ -78,7 +78,16 @@
       <tbody>
         <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
-          <td>{{ row.status }}</td>
+          <td>
+            {{ row.status }}
+            <template v-if="confirmationForRow(meta.key, Number(row.id))">
+              <span class="confirm-note" :data-testid="`confirm-${row.id}`">
+                <template v-if="confirmationForRow(meta.key, Number(row.id))!.state === 'applied'">确认已生效</template>
+                <template v-else-if="confirmationForRow(meta.key, Number(row.id))!.state === 'rejected'">确认未生效</template>
+                <template v-else>需要继续提交</template>：{{ confirmationForRow(meta.key, Number(row.id))!.note }}
+              </span>
+            </template>
+          </td>
           <td class="row-actions">
             <button
               v-for="action in meta.actions"
@@ -86,9 +95,20 @@
               class="link"
               type="button"
               :data-testid="`action-${row.id}-${action}`"
+              :disabled="isConfirming(row.id, action)"
               @click="runActionWithSideEffect(action, row)"
             >
-              {{ action }}
+              {{ isConfirming(row.id, action) ? '提交中…' : action }}
+            </button>
+          </td>
+        </tr>
+        <tr v-for="receipt in pendingReceipts" :key="receipt.key" :data-testid="`pending-${receipt.id}`" class="pending-row">
+          <td :colspan="meta.fields.length">确认已受理，待完成落库：#{{ receipt.id }} {{ receipt.label }}</td>
+          <td>待补办</td>
+          <td class="row-actions">
+            <span>{{ receipt.note }}</span>
+            <button class="link" type="button" :data-testid="`resume-${receipt.id}`" @click="resumeConfirmation(receipt)">
+              回到原记录继续提交
             </button>
           </td>
         </tr>
@@ -134,12 +154,19 @@ import {
   moduleMeta,
   runAction as applyAction,
 } from '@/api/local-service'
+import {
+  confirmationForRow,
+  isConfirmationAction,
+  performConfirmation,
+  pendingForModule,
+  resumePending,
+} from '@/api/confirmation'
+import { confirmationVersion, type ConfirmationReceipt } from '@/data/confirmations'
 import type { EntryRow } from '@/data/types'
 import { allRows } from '@/data/local-store'
 
 // 跨模块消费者
 import { getWaterRecordsForStation, getAirRecordsForStation, getNoiseRecordsForStation, getPatrolPathsForStation, getAlertSummaryForStation, getDevicesForStation } from '@/domain/station'
-import { submitWaterWithAlertCheck } from '@/domain/water'
 import { checkNoiseAndAlert } from '@/domain/noise'
 import { checkAirAndAlert } from '@/domain/air'
 import { createAuditForLabReport } from '@/domain/lab'
@@ -147,7 +174,6 @@ import { checkCalibrationAndAlert, updateDeviceOnCalibration } from '@/domain/ca
 import { sectionMonitoringSnapshot } from '@/domain/flow'
 import { buildSampleTrace, suggestCalibrationForSample } from '@/domain/transfer'
 import { createHandoverTodoForOverdueDevice } from '@/domain/device'
-import { createHandoverOnAlertConfirm } from '@/domain/alert'
 import { createAuditOnMonthlyConfirm } from '@/domain/monthly'
 import { handoverSummaryForPerson, generateHandoverPatrolReminder } from '@/domain/handover'
 import { rejectAuditAndRevert } from '@/domain/audit'
@@ -166,6 +192,20 @@ const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
 const showCrossPanel = ref(false)
+const confirmingKey = ref('')
+const pendingReceipts = ref<ConfirmationReceipt[]>([])
+
+function isConfirming(id: number, action: string): boolean {
+  return confirmingKey.value === `${meta.key}:${id}:${action}`
+}
+
+function syncPendingReceipts() {
+  pendingReceipts.value = pendingForModule(meta.key)
+}
+
+
+// 确认结果更新后，原记录上的说明与待补办行跟着刷新。
+watch(confirmationVersion, syncPendingReceipts)
 
 // 跨模块关联
 const hasCrossModules = computed(() => {
@@ -340,6 +380,25 @@ async function submitCreate() {
 async function runActionWithSideEffect(action: string, row: EntryRow) {
   errorMessage.value = ''
   sideEffectNote.value = ''
+
+  // 确认类动作（水质提交确认、报警发出）先登记再落库，切走页面也不会丢。
+  if (isConfirmationAction(meta.key, action)) {
+    confirmingKey.value = `${meta.key}:${row.id}:${action}`
+    try {
+      const outcome = performConfirmation(meta.key, Number(row.id), action, row)
+      if (!outcome.ok) throw new Error(outcome.message)
+      sideEffectNote.value = outcome.note
+      await reload()
+      if (showCrossPanel.value) buildCrossPanelData()
+    } catch (error) {
+      errorMessage.value = error instanceof Error ? error.message : '操作失败'
+    } finally {
+      confirmingKey.value = ''
+      syncPendingReceipts()
+    }
+    return
+  }
+
   try {
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
@@ -355,14 +414,28 @@ async function runActionWithSideEffect(action: string, row: EntryRow) {
   }
 }
 
+function resumeConfirmation(receipt: ConfirmationReceipt) {
+  errorMessage.value = ''
+  sideEffectNote.value = ''
+  try {
+    const stillPending = resumePending(meta.key)
+    const current = stillPending.find((item) => item.key === receipt.key)
+    sideEffectNote.value = current
+      ? current.note
+      : '这笔确认已办结'
+    void reload().then(() => {
+      syncPendingReceipts()
+      if (showCrossPanel.value) buildCrossPanelData()
+    })
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '补办失败'
+  } finally {
+    syncPendingReceipts()
+  }
+}
+
 function applyCrossModuleSideEffect(action: string, row: EntryRow): string {
   const notes: string[] = []
-
-  // 水质记录提交确认 → 触发超标报警检查
-  if (props.moduleKey === 'water' && action === '提交确认') {
-    const { alert } = submitWaterWithAlertCheck(row)
-    if (alert) notes.push(`自动生成超标报警 #${alert.id}`)
-  }
 
   // 噪声监测提交确认 → 触发噪声报警
   if (props.moduleKey === 'noise' && action === '提交确认') {
@@ -394,12 +467,6 @@ function applyCrossModuleSideEffect(action: string, row: EntryRow): string {
   if (props.moduleKey === 'monthly' && action === '提交月报') {
     const audit = createAuditOnMonthlyConfirm(row)
     if (audit) notes.push(`已生成审核任务 #${audit.id}`)
-  }
-
-  // 超标报警确认 → 生成班次交班
-  if (props.moduleKey === 'alert' && action === '发出报警') {
-    const todo = createHandoverOnAlertConfirm(row)
-    if (todo) notes.push(`已生成交班待办 #${todo.id}`)
   }
 
   // 样品流转确认 → 生成标样核查建议
@@ -450,5 +517,13 @@ watch(showCrossPanel, (val) => {
   if (val) buildCrossPanelData()
 })
 
-onMounted(reload)
+onMounted(async () => {
+  // 先补办离开页面时已受理但尚未落库的确认，再读取列表，避免把未生效的记录当成已办结。
+  const unresolved = resumePending(meta.key)
+  syncPendingReceipts()
+  await reload()
+  if (unresolved.length > 0) {
+    sideEffectNote.value = `有 ${unresolved.length} 笔确认需要继续提交，请回到原记录重新提交`
+  }
+})
 </script>

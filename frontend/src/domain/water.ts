@@ -52,12 +52,19 @@ export function getExceedingWaterRecords(): EntryRow[] {
   return listRows('water').filter((r) => isWaterExceeding(r).overall)
 }
 
-/** 触发超标报警（写入者：water→alert） */
+/** 触发超标报警（写入者：water→alert）；同一水质记录只派发一次，返回是否本次新派发。 */
 export function triggerAlertForWater(waterRow: EntryRow): EntryRow | null {
+  return dispatchWaterAlert(waterRow).alert
+}
+
+export function dispatchWaterAlert(waterRow: EntryRow): { alert: EntryRow | null; created: boolean } {
   const exceeding = isWaterExceeding(waterRow)
-  if (!exceeding.overall) return null
+  if (!exceeding.overall) return { alert: null, created: false }
 
   const alertRows = listRows('alert')
+  const existing = alertRows.find((row) => String(row['附注'] || '').includes(`水质记录#${waterRow.id}`))
+  if (existing) return { alert: existing, created: false }
+
   const id = Math.max(0, ...alertRows.map((r) => Number(r.id) || 0)) + 1
   const reasons: string[] = []
   if (exceeding.dissolved) reasons.push(`溶解氧低于${DISSOLVED_OXYGEN_MIN}`)
@@ -77,12 +84,15 @@ export function triggerAlertForWater(waterRow: EntryRow): EntryRow | null {
     附注: `由水质记录#${waterRow.id}自动触发`,
   }
   saveRows('alert', [...alertRows, alert])
-  return alert
+  return { alert, created: true }
 }
 
-/** 确认水质记录时自动触发报警检测（水质的「提交确认」副作用） */
+/**
+ * 确认水质记录时自动触发报警检测（水质的「提交确认」副作用）。
+ * 传入的应是落库后的最新记录；已经不再是待确认的记录不会重复派发。
+ */
 export function submitWaterWithAlertCheck(waterRow: EntryRow): { confirmed: boolean; alert: EntryRow | null } {
-  if (waterRow.status !== '草稿') return { confirmed: false, alert: null }
+  if (waterRow.status !== '待确认' && waterRow.status !== '草稿') return { confirmed: false, alert: null }
   const alert = triggerAlertForWater(waterRow)
   return { confirmed: true, alert }
 }

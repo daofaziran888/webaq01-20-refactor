@@ -31,6 +31,10 @@ export type PageResult = {
 export type ActionResult = {
   ok: boolean
   message: string
+  /** 同一单号已处于目标状态，本次未重复落库。 */
+  repeated?: boolean
+  /** 本次落库后的记录，便于跨模块副作用拿到最新状态。 */
+  row?: EntryRow
 }
 
 export type OverviewResult = {

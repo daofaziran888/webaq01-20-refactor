@@ -55,10 +55,16 @@ export function alertSummaryByProject(): Record<string, number> {
   return summary
 }
 
-/** 确认报警后生成班次交班待办（写入者：alert→handover） */
+/**
+ * 确认报警后生成班次交班待办（写入者：alert→handover）。
+ * 只有「已确认」的报警才派发；没有真正生效的报警不会写成已交班。
+ */
 export function createHandoverOnAlertConfirm(alertRow: EntryRow): EntryRow | null {
   if (alertRow.status !== '已确认') return null
   const handoverRows = listRows('handover')
+  // 已交班的报警不再重复派发待办。
+  const existing = handoverRows.find((row) => String(row['附注'] || '').includes(`关联报警#${alertRow.id}`))
+  if (existing) return existing
   const id = Math.max(0, ...handoverRows.map((r) => Number(r.id) || 0)) + 1
   const todo: EntryRow = {
     id,
